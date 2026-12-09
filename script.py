@@ -5,6 +5,29 @@ from pathlib import Path
 
 SEPARATOR = "\n-----\n\n"
 IGNORE_FILENAME = "fichier_a_ignorer.txt"
+SAFE_SUFFIXES = {".py", ".md", ".txt", ".toml", ".ini", ".cfg", ".json",
+                 ".yaml", ".yml", ".html", ".css", ".js", ".jsx", ".ts",
+                 ".tsx", ".bat", ".sh", ".sql"}
+BLOCKED_DIRS = {".git", ".venv", "venv", "env", "node_modules", "__pycache__",
+                "backups", "backup", "logs", "log", "dist", "build", ".next"}
+
+
+def safe_file(path):
+    name = path.name.lower()
+    if any(part.lower() in BLOCKED_DIRS for part in path.parts):
+        return False
+    if (name.startswith((".env", "merged_code", "secret", "credential")) or
+            any(part in name for part in ("secret", "credential", "backup", ".sqlite", ".db", ".log")) or
+            path.suffix.lower() not in SAFE_SUFFIXES):
+        return False
+    try:
+        content = path.read_bytes()
+        if b"\x00" in content:
+            return False
+        content.decode("utf-8")
+        return True
+    except (OSError, UnicodeDecodeError):
+        return False
 
 def load_ignore_patterns(base_path):
     """Charge les règles de exclusion depuis fichier_a_ignorer.txt."""
@@ -37,17 +60,18 @@ def collect_code_files(path):
     patterns = load_ignore_patterns(path if path.is_dir() else path.parent)
 
     if path.is_file():
-        if not is_ignored(path.name, patterns):
+        if not is_ignored(path.name, patterns) and safe_file(path):
             files.append(path)
     elif path.is_dir():
         for root, dirs, filenames in os.walk(path):
             # Filtrer les dossiers en place pour éviter d'entrer dedans (gain de temps)
-            dirs[:] = [d for d in dirs if not is_ignored(d, patterns)]
+            dirs[:] = [d for d in dirs if not is_ignored(d, patterns) and d.lower() not in BLOCKED_DIRS]
 
             for f in filenames:
                 if not is_ignored(f, patterns):
                     file_path = Path(root) / f
-                    files.append(file_path)
+                    if safe_file(file_path):
+                        files.append(file_path)
     return files
 
 def main():
@@ -76,7 +100,7 @@ def main():
                 relative_path = file.name
 
             try:
-                with open(file, "r", encoding="utf-8", errors="ignore") as f:
+                with open(file, "r", encoding="utf-8") as f:
                     code = f.read()
                 
                 out.write(f"FILE: {relative_path}\n")
