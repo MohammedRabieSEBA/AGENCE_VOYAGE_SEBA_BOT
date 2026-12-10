@@ -154,6 +154,10 @@ async def show_user(callback, state, target):
         await base.answer_callback(callback, "❌ Utilisateur introuvable.", base.keyboard([("⬅️ Retour", nav_button(await state.get_data()))]))
         return
     data = await state.get_data()
+    profile_nonce = secrets.token_hex(6)
+    task_nonce = secrets.token_hex(8)
+    await state.update_data(ap_target=target, ap_open_nonce=profile_nonce,
+                            at_target=target, at_open_nonce=task_nonce)
     if (data.get("nav") or {}).get("kind") == "search":
         base.reset_timer(callback.from_user.id, state, callback.bot)
     telegram_name = " ".join(x for x in (user["first_name"], user["last_name"]) if x)
@@ -171,6 +175,8 @@ async def show_user(callback, state, target):
         [("⚙️ Modifier les permissions", f"section:{target}:permissions")],
         [("⭐ Modifier la priorité", f"edit:{target}:priority")],
         [("🔐 Gérer l'accès", f"section:{target}:access")],
+        [("📂 Gérer les profils", f"apopen:{profile_nonce}")],
+        [("📋 Gérer les tâches", f"atopen:{task_nonce}")],
         [("🔄 Actualiser", f"user:{target}"), ("⬅️ Retour", nav_button(data))]))
 
 

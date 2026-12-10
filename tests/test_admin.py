@@ -300,7 +300,7 @@ class AdminTests(unittest.IsolatedAsyncioTestCase):
         with sqlite3.connect(old) as db:
             self.assertEqual(db.execute("SELECT state,delivered_at FROM request_deliveries").fetchone(),
                              ("DELIVERED", "2026-01-01"))
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
         db.close()
         self.assertEqual(len(list((self.path.parent / "backend" / "backups").glob("volz-before-v3-*.db"))), 1)
 

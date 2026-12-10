@@ -33,7 +33,8 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         await users.approve(100, 8, "Élodie Client", "+213555123456", "Note", {})
         await self.send(text="/start")
         buttons = self.fake.calls[-1].reply_markup.inline_keyboard
-        self.assertEqual(len(buttons), 5)
+        self.assertEqual([row[0].callback_data for row in buttons],
+                         ["dashboard", "pending:0", "directory:ALL:0", "search", "admin_tasks", "flight_config"])
         await self.send(callback="directory:ALL:0")
         text = self.fake.calls[-1].text
         self.assertIn("Page 1/2", text)
@@ -49,6 +50,8 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         text = self.fake.calls[-1].text
         for expected in ("Élodie Client", "+213555123456", "Note", "Tentatives maximales : 100", "Intervalle minimal : 60"):
             self.assertIn(expected, text)
+        self.assertTrue(any(button.text == "📋 Gérer les tâches" and button.callback_data.startswith("atopen:")
+                            for row in self.fake.calls[-1].reply_markup.inline_keyboard for button in row))
         before = len(self.fake.calls)
         await self.send(callback="directory:ALL:-1")
         self.assertEqual(type(self.fake.calls[-1]).__name__, "AnswerCallbackQuery")
@@ -207,6 +210,12 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         existing = await users.create_request(999, "example", "Test", None, ())
         self.assertTrue(existing)
         with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE monitoring_notifications")
+            db.execute("DROP TABLE monitoring_execution")
+            db.execute("DROP TABLE monitoring_observations")
+            db.execute("DROP TABLE monitoring_attempts")
+            db.execute("DROP TABLE monitoring_task_history")
+            db.execute("DROP TABLE monitoring_tasks")
             db.execute("DROP TRIGGER profiles_history_update")
             db.execute("DROP TRIGGER profiles_history_delete")
             db.execute("DROP TRIGGER profiles_revision_update")

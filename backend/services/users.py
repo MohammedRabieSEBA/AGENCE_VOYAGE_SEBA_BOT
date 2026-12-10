@@ -159,6 +159,9 @@ async def change_status(user_id, actor_id, new_status, expected_status=None, exp
             await db.execute("""UPDATE users SET status=?,
                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE telegram_id=?""",
                 (new_status, user_id))
+            if new_status != "AUTHORIZED":
+                from backend.services import tasks
+                await tasks._revoke_running(db, user_id, actor_id)
             await db.execute("""INSERT INTO admin_audit
                 (actor_id,target_id,action,previous_status,new_status) VALUES (?,?,?,?,?)""",
                 (actor_id, user_id, "STATUS_CHANGED", old_status, new_status))

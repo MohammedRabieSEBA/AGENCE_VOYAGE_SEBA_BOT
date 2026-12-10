@@ -1,16 +1,19 @@
 import copy
 import unittest
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
 from backend.bots.user_bot import bot
 from backend.database import db_manager
-from backend.services import airports, cabin_search, cabins, volz_api
+from backend.services import airports, cabin_search, cabins, tasks, users, volz_api
+import executor_support
 import test_workflow
 
 
 class MultiCabinTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = test_workflow.WorkflowTests.asyncSetUp
     callback = test_workflow.WorkflowTests.callback
+    reply_name = test_workflow.WorkflowTests.reply_name
 
     def payload(self, selection=None):
         payload = {"trip_type": "OW", "destinations": [{"origin": "ALG", "destination": "CDG",
@@ -118,11 +121,10 @@ class MultiCabinTests(unittest.IsolatedAsyncioTestCase):
                 return None, "empty"
             return [(volz_api.Price(40, "DZD"), "Actual First")], "ok"
         sender = AsyncMock()
-        with patch.object(volz_api, "search_flights", side_effect=service), \
-                patch.object(bot.access, "authorized", new_callable=AsyncMock, return_value=True), \
-                patch.object(bot, "bot", sender), patch.object(bot.asyncio, "sleep", new_callable=AsyncMock):
-            await bot.monitor_task(20, "PROFILE", payload, "", 3, 60, 50, ("08:00", "22:00"),
-                                   20, ("ECONOMY", "PREMIUM_ECONOMY", "FIRST"))
+        with patch.object(volz_api, "search_flights", side_effect=service):
+            executor, task_id, controller = await executor_support.start(
+                self, payload, profile="PROFILE", attempts=3, sender=sender)
+            await executor_support.finish(executor, task_id, controller)
         self.assertEqual(calls, ["ECONOMY", "PREMIUM_ECONOMY"])
         self.assertEqual(sender.send_message.await_count, 6)
         self.assertIn("Actual First", sender.send_message.await_args_list[0].args[1])
@@ -132,20 +134,18 @@ class MultiCabinTests(unittest.IsolatedAsyncioTestCase):
         payload = self.payload({"cabin_selection": {"mode": "SELECTED", "classes": ["ECONOMY", "FIRST"]}})
         sender = AsyncMock()
         mock = AsyncMock(side_effect=[volz_api.SearchError(), (None, "empty")])
-        with patch.object(volz_api, "search_flights", mock), \
-                patch.object(bot.access, "authorized", new_callable=AsyncMock, return_value=True), \
-                patch.object(bot, "bot", sender):
-            await bot.monitor_task(20, "PROFILE", payload, "", 1, 0, 50, ("08:00", "22:00"),
-                                   20, ("ECONOMY", "FIRST"))
+        with patch.object(volz_api, "search_flights", mock):
+            executor, task_id, controller = await executor_support.start(self, payload, profile="PROFILE", sender=sender)
+            await executor_support.finish(executor, task_id, controller)
         self.assertIn("incomplète", sender.send_message.await_args.args[1])
-        mock.reset_mock(side_effect=True)
-        mock.return_value = (None, "empty")
         sender.reset_mock()
-        with patch.object(volz_api, "search_flights", mock), \
-                patch.object(bot.access, "authorized", new_callable=AsyncMock, side_effect=[True, True, True, False]), \
-                patch.object(bot, "bot", sender):
-            await bot.monitor_task(20, "PROFILE", payload, "", 1, 0, 50, ("08:00", "22:00"),
-                                   20, ("ECONOMY", "FIRST"))
+        async def revoke(*args):
+            await users.change_status(20, 1, "SUSPENDED")
+            return None, "empty"
+        mock = AsyncMock(side_effect=revoke)
+        with patch.object(volz_api, "search_flights", mock):
+            executor, task_id, controller = await executor_support.start(self, payload, profile="PROFILE", sender=sender)
+            await executor_support.finish(executor, task_id, controller)
         self.assertEqual(mock.await_count, 1)
         sender.send_message.assert_not_awaited()
 
@@ -153,15 +153,15 @@ class MultiCabinTests(unittest.IsolatedAsyncioTestCase):
         payload = self.payload({"cabin_selection": {"mode": "SELECTED", "classes": ["ECONOMY", "FIRST"]}})
         sender = AsyncMock()
         mock = AsyncMock(return_value=(None, "empty"))
-        with patch.object(volz_api, "search_flights", mock), \
-                patch.object(bot.access, "authorized", new_callable=AsyncMock, return_value=True), \
-                patch.object(bot, "bot", sender), \
-                patch.object(bot.asyncio, "sleep", new_callable=AsyncMock) as sleep:
-            await bot.monitor_task(20, "PROFILE", payload, "", 2, 60, 50, ("08:00", "22:00"),
-                                   20, ("ECONOMY", "FIRST"))
+        with patch.object(volz_api, "search_flights", mock):
+            executor, task_id, controller = await executor_support.start(
+                self, payload, profile="PROFILE", attempts=2, sender=sender)
+            await executor_support.finish(executor, task_id, controller)
         self.assertEqual([x.args[0]["cabin"] for x in mock.await_args_list],
                          ["ECONOMY", "FIRST", "ECONOMY", "FIRST"])
-        sleep.assert_awaited_once_with(60)
+        cycles = await tasks.attempts(20, 20, task_id)
+        self.assertGreaterEqual((datetime.fromisoformat(cycles[1]["executed_at"])
+                                 - datetime.fromisoformat(cycles[0]["executed_at"])).total_seconds(), 60)
         self.assertIn("Aucun vol trouvé", sender.send_message.await_args.args[1])
 
     async def test_disabled_legacy_profile_is_not_executed(self):
@@ -211,6 +211,7 @@ class MultiCabinTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Offre réelle", texts)
         data = await self.state.get_data()
         await bot.ask_profile_name(self.callback("save_search_" + data["search_nonce"]), self.state)
+        self.reply_name()
         self.message.text = "PARTIAL"
         await bot.save_profile_final(self.message, self.state)
         saved, _ = await db_manager.get_profile("PARTIAL", 20)

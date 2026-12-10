@@ -37,6 +37,19 @@ class AdminAccess(BaseMiddleware):
         except Exception:
             logger.error("Administrator access check failed")
             return
+        if isinstance(event, Message) and not (event.text or "").startswith("/"):
+            from backend.bots.admin_bot import profile_name_sessions
+            stale = await profile_name_sessions.obsolete_reply(event, sender.id, data["bot"].id, data.get("state"))
+            if stale:
+                return
+            if stale is False and data.get("state") is not None:
+                data["raw_state"] = await data["state"].get_state()
+            from backend.bots.admin_bot import task_management
+            stale = await task_management.obsolete_reply(event, sender.id, data["bot"].id, data.get("state"))
+            if stale:
+                return
+            if stale is False and data.get("state") is not None:
+                data["raw_state"] = await data["state"].get_state()
         return await handler(event, data)
 
 
@@ -70,13 +83,15 @@ def reset_timer(admin_id, state, bot):
     async def expire():
         try:
             await asyncio.sleep(session_timeout())
-            if timers.get(admin_id) is not asyncio.current_task():
-                return
-            await state.clear()
-            try:
-                await bot.send_message(admin_id, "⏳ Délai écoulé. L'opération a été annulée.", parse_mode=None)
-            except Exception:
-                logger.warning("Administrator timeout notification failed")
+            from backend.bots.admin_bot import profile_name_sessions
+            async with profile_name_sessions.lock_for(admin_id):
+                if timers.get(admin_id) is not asyncio.current_task() or profile_name_sessions.sessions.get(admin_id):
+                    return
+                await state.clear()
+                try:
+                    await bot.send_message(admin_id, "⏳ Délai écoulé. L'opération a été annulée.", parse_mode=None)
+                except Exception:
+                    logger.warning("Administrator timeout notification failed")
         finally:
             if timers.get(admin_id) is asyncio.current_task():
                 timers.pop(admin_id, None)
@@ -85,6 +100,8 @@ def reset_timer(admin_id, state, bot):
 
 async def clear_session(admin_id, state):
     cancel_timer(admin_id)
+    from backend.bots.admin_bot import profile_name_sessions
+    await profile_name_sessions.cancel(admin_id)
     await state.clear()
 
 
@@ -108,6 +125,7 @@ async def answer_callback(callback, text, markup=None):
 
 MENU = keyboard([("📊 Tableau de bord", "dashboard")], [("🔔 Demandes en attente", "pending:0")],
                 [("👥 Utilisateurs", "directory:ALL:0")], [("🔍 Rechercher un utilisateur", "search")],
+                [("📋 Gestion des tâches", "admin_tasks")],
                 [("✈️ Configuration des vols", "flight_config")])
 
 
@@ -124,7 +142,8 @@ async def menu(callback: CallbackQuery, state: FSMContext):
 
 
 @dp.callback_query(F.data == "dashboard")
-async def dashboard(callback: CallbackQuery):
+async def dashboard(callback: CallbackQuery, state: FSMContext):
+    await clear_session(callback.from_user.id, state)
     async with connection() as db:
         rows = await (await db.execute("SELECT status, COUNT(*) FROM users GROUP BY status")).fetchall()
     counts = dict(rows)
@@ -479,3 +498,7 @@ from backend.bots.admin_bot.management import router as management_router
 dp.include_router(management_router)
 from backend.bots.admin_bot.flight_config import router as flight_config_router
 dp.include_router(flight_config_router)
+from backend.bots.admin_bot.task_management import router as task_router
+dp.include_router(task_router)
+from backend.bots.admin_bot.profile_management import router as profile_router
+dp.include_router(profile_router)

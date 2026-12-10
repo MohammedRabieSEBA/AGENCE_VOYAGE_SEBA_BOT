@@ -10,7 +10,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from backend.database import db_manager
-from backend.services import volz_api
+from backend.services import users, volz_api
+import executor_support
 import script
 
 
@@ -110,27 +111,35 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
 
 class MonitoringTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_dzd_numeric_prices_alert(self):
-        from backend.bots.user_bot import bot
-        from backend.services import date_search, cabin_search
         from datetime import date
-        payload = {"trip_type": "OW", "cabin": "ECONOMY", "destinations": [
+        payload = {"trip_type": "OW", "adults": 1, "cabin": "ECONOMY", "destinations": [
             {"origin": "ALG", "destination": "CDG", "departure_date": "2026-07-25"}]}
         sender = AsyncMock()
         search = AsyncMock(return_value=([(volz_api.Price(1, "EUR"), "eur"),
                                           (None, "invalid"),
                                           (volz_api.Price(50, "DZD"), "dzd")], ""))
-        with patch("backend.services.dates.today", return_value=date(2026, 1, 1)), \
-                patch.object(date_search, "permission", new_callable=AsyncMock, return_value=1), \
-                patch.object(cabin_search, "resolve", new_callable=AsyncMock, return_value=(("ECONOMY",), "INTERNATIONAL")), \
-                patch.object(bot, "bot", sender), patch.object(bot.access, "authorized", new_callable=AsyncMock, return_value=True), patch.object(bot.volz_api, "search_flights", search), \
-                patch.object(bot.asyncio, "sleep", new_callable=AsyncMock):
-            await bot.monitor_task(1, "P", payload, "", 1, 0, 20, ("00:00", "23:59"))
-            self.assertEqual(sender.send_message.await_count, 1)
-            self.assertNotIn("ALERTE PRIX", sender.send_message.await_args.args[1])
-            sender.reset_mock()
-            await bot.monitor_task(1, "P", payload, "", 1, 0, 60, ("00:00", "23:59"))
-            self.assertEqual(sender.send_message.await_count, 6)
-            self.assertIn("dzd", sender.send_message.await_args_list[0].args[1])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(db_manager, "ROOT", root), \
+                    patch.object(db_manager, "database_path", return_value=root / "test.db"), \
+                    patch("backend.services.dates.today", return_value=date(2026, 1, 1)), \
+                    patch.object(volz_api, "search_flights", search):
+                await db_manager.init_db()
+                await users.create_request(1, None, "Test", None, ())
+                await users.approve(1, 8, "Test", "123", None, {})
+                executor, task_id, controller = await executor_support.start(
+                    self, payload, owner=1, price=20, times=("00:00", "23:59"), sender=sender)
+                await executor_support.finish(executor, task_id, controller)
+                await executor.shutdown()
+                self.assertEqual(sender.send_message.await_count, 1)
+                self.assertNotIn("ALERTE PRIX", sender.send_message.await_args.args[1])
+                sender.reset_mock()
+                executor, task_id, controller = await executor_support.start(
+                    self, payload, owner=1, price=60, times=("00:00", "23:59"), sender=sender)
+                await executor_support.finish(executor, task_id, controller)
+                await executor.shutdown()
+                self.assertEqual(sender.send_message.await_count, 6)
+                self.assertIn("dzd", sender.send_message.await_args_list[0].args[1])
 
 
 class ExportTests(unittest.TestCase):

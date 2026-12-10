@@ -1,4 +1,5 @@
 """Offline integration checks for the existing search and monitoring workflow."""
+import asyncio
 import copy
 from datetime import date
 import sqlite3
@@ -11,10 +12,11 @@ from unittest.mock import AsyncMock, patch
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import ForceReply
 
-from backend.bots.user_bot import bot
+from backend.bots.user_bot import access, bot
 from backend.database import db_manager
-from backend.services import volz_api, users
+from backend.services import task_executor, tasks as task_service, volz_api, users
 from test_foundation import Response, Session
 
 
@@ -52,14 +54,35 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.state = FSMContext(self.storage, StorageKey(bot_id=1, chat_id=10, user_id=20))
         self.message = SimpleNamespace(
             chat=SimpleNamespace(id=10), from_user=SimpleNamespace(id=20), text="",
-            answer=AsyncMock(), edit_text=AsyncMock(), edit_reply_markup=AsyncMock())
+            reply_to_message=None, answer=AsyncMock(), edit_text=AsyncMock(), edit_reply_markup=AsyncMock())
+        self.prompt_id = 100000
+        async def answer(*args, **kwargs):
+            if isinstance(kwargs.get("reply_markup"), ForceReply):
+                self.prompt_id += 1
+                return SimpleNamespace(message_id=self.prompt_id)
+            return self.message.answer.return_value
+        self.message.answer.side_effect = answer
+        self.addAsyncCleanup(bot.profile_sessions.shutdown)
         await db_manager.init_db()
         await users.create_request(20, None, "Test", None, [])
         await users.approve(20, 1, "Test", "123", None, {})
+    async def start_monitor_executor(self):
+        async def send_monitor(owner, text):
+            await bot.bot.send_message(owner, text, parse_mode=None)
+        executor = task_executor.TaskExecutor(send_monitor, track=access.track, notification_delay=0)
+        executor_patch = patch.object(bot, "monitor_executor", executor)
+        executor_patch.start()
+        self.addCleanup(executor_patch.stop)
+        self.addAsyncCleanup(executor.shutdown)
+        await executor.start()
 
     def callback(self, data):
         return SimpleNamespace(data=data, message=self.message,
                                from_user=self.message.from_user, answer=AsyncMock())
+
+    def reply_name(self):
+        session = bot.profile_sessions.current(20, 10)
+        self.message.reply_to_message = SimpleNamespace(message_id=session.prompt_id)
 
     async def fill_search(self, trip="OW"):
         await bot.start_recherche(self.message, self.state)
@@ -99,6 +122,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
                 "itinerary_stops": {}, **({"departure_flexibility": {"days": 1}} if trip == "OW" else {})}
 
     async def test_one_way_search_pagination_save_and_monitor(self):
+        await self.start_monitor_executor()
         await self.fill_search()
         flights = [synthetic_flight(i, 100 - i * 10) for i in range(1, 7)]
         flights.append(synthetic_flight(7, 1, "XX"))
@@ -136,6 +160,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum("MONTANT TTC" in call.args[0] for call in self.message.answer.await_args_list), 1)
 
         await bot.ask_profile_name(self.callback("save_search_" + nonce), self.state)
+        self.reply_name()
         self.message.text = "ete 26"
         await bot.save_profile_final(self.message, self.state)
         saved, airline = await db_manager.get_profile("ETE_26", 20)
@@ -144,24 +169,50 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         example = confirmation.split("`")[3]
         self.assertIsNotNone(bot.MONITORING_REGEX.fullmatch(example))
         self.message.text = "ETE_26-2(60)-50-[08:00-20:00]"
-        tasks = []
         sender = AsyncMock()
         monitoring_session = Session([Response({"data": [synthetic_flight(8, 40)]}), Response({"data": []})])
-        create_task = bot.asyncio.create_task
-        def capture(coro):
-            task = create_task(coro)
-            tasks.append(task)
-            return task
-        with patch.object(bot.asyncio, "create_task", side_effect=capture), \
-                patch.object(bot.asyncio, "sleep", new_callable=AsyncMock), \
-                patch.object(bot, "bot", sender), \
+        with patch.object(bot, "bot", sender), \
                 patch.object(volz_api.aiohttp, "ClientSession", return_value=monitoring_session):
             await bot.handle_monitoring(self.message, self.state)
-            self.assertEqual(len(tasks), 1)
-            await tasks[0]
+            durable = await task_service.list_tasks(20, 20)
+            self.assertEqual(len(durable), 1)
+            task_id = durable[0]["task_id"]
+            controller = bot.monitor_executor.controllers.get(task_id)
+            if controller:
+                await controller
+            notification = bot.monitor_executor.notifications.get(task_id)
+            if notification:
+                await notification
         self.assertEqual(sender.send_message.await_count, 6)
         self.assertIn("ALERTE PRIX", sender.send_message.await_args_list[0].args[1])
         self.assertEqual(monitoring_session.payloads[0]["destinations"], expected["destinations"])
+
+    async def test_repeated_text_launch_is_durable_and_idempotent(self):
+        await self.start_monitor_executor()
+        payload = {"trip_type": "OW", "adults": 1, "cabin": "ECONOMY",
+                   "destinations": [{"origin": "ALG", "destination": "CDG",
+                                     "departure_date": "2026-07-25"}]}
+        await db_manager.save_profile("P", 20, payload, "AH")
+        self.message.message_id = 12345
+        self.message.text = "P-1(60)-50-[08:00-20:00]"
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def search(*args):
+            captured = await task_service.by_request(20, 20, "telegram:12345")
+            self.assertEqual((captured["status"], captured["payload"]), ("RUNNING", payload))
+            entered.set()
+            await release.wait()
+            return [(volz_api.Price(40, "DZD"), "Offer")], "ok"
+        with patch.object(bot, "bot", AsyncMock()), patch.object(volz_api, "search_flights", side_effect=search):
+            await bot.handle_monitoring(self.message, self.state)
+            await entered.wait()
+            await bot.handle_monitoring(self.message, self.state)
+            self.assertEqual(len(await task_service.list_tasks(20, 20)), 1)
+            self.assertIn("déjà", self.message.answer.await_args.args[0])
+            release.set()
+            controller = next(iter(bot.monitor_executor.controllers.values()))
+            await controller
+            for worker in tuple(bot.monitor_executor.notifications.values()):
+                await worker
 
     async def test_round_trip_payload_and_no_airline(self):
         await self.fill_search("RT")
@@ -207,7 +258,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         await db_manager.init_db()
         self.assertEqual(await db_manager.get_profile("TEST", 1), ({"hello": "world"}, "AH"))
         with sqlite3.connect(self.db) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         db.close()
         self.assertFalse((self.root / "backend" / "backups").exists())

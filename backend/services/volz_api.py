@@ -4,10 +4,12 @@ import copy
 import logging
 import math
 import json
+from contextvars import ContextVar
 from datetime import datetime
 from backend.config import http_timeout
 
 logger = logging.getLogger(__name__)
+request_guard = ContextVar("volz_monitoring_request_guard", default=None)
 
 
 class SearchError(Exception):
@@ -54,6 +56,9 @@ async def search_flights(payload, airline_filter="",time_range=None):
             page_payload["page"] = page
             
             try:
+                guard = request_guard.get()
+                if guard is not None:
+                    await guard()
                 async with session.post(url, json=page_payload, headers=headers) as response:
                     if response.status not in [200, 201]:
                         logger.warning("VOLZ returned HTTP %s on page %s", response.status, page)

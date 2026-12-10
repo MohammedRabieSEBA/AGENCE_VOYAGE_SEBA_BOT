@@ -28,17 +28,26 @@ async def run_bots(user_token_value, admin_token_value, administrators):
     from aiogram.client.default import DefaultBotProperties
     from aiogram.enums import ParseMode
     from backend.database import db_manager
+    from backend.services import profiles, task_executor
     from backend.bots.user_bot import bot as user_module, access
     from backend.bots.admin_bot import bot as admin_module
     from backend.bots.admin_bot.delivery import worker
 
     await db_manager.init_db()
+    await profiles.archive_all()
     user_instance = None
     admin_instance = None
+    executor = None
     tasks = []
     try:
+        tasks.append(asyncio.create_task(profiles.archive_worker()))
         user_instance = Bot(token=user_token_value, default=DefaultBotProperties(parse_mode=ParseMode.MARKDOWN))
         user_module.bot = user_instance
+        async def send_monitor_notification(owner, text):
+            await user_instance.send_message(owner, text, parse_mode=None)
+        executor = task_executor.TaskExecutor(send_monitor_notification, track=access.track)
+        user_module.monitor_executor = executor
+        await executor.start()
         if admin_token_value:
             admin_instance = Bot(token=admin_token_value)
             admin_module.user_bot = user_instance
@@ -70,6 +79,13 @@ async def run_bots(user_token_value, admin_token_value, administrators):
             task.cancel()
         if updates:
             await asyncio.gather(*updates, return_exceptions=True)
+        if executor:
+            await executor.shutdown()
+        if user_module.monitor_executor is executor:
+            user_module.monitor_executor = None
+        await user_module.profile_sessions.shutdown()
+        from backend.bots.admin_bot import profile_name_sessions
+        await profile_name_sessions.shutdown()
         timers = list(user_module.fsm_timeouts.values()) + list(admin_module.timers.values())
         for task in timers:
             task.cancel()

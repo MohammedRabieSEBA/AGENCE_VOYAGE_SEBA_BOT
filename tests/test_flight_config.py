@@ -206,6 +206,12 @@ class FlightConfigTests(unittest.IsolatedAsyncioTestCase):
     async def test_v4_migration_backup_and_data_preservation(self):
         await db_manager.save_profile("P", 123, {"saved": True}, "")
         with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE monitoring_notifications")
+            db.execute("DROP TABLE monitoring_execution")
+            db.execute("DROP TABLE monitoring_observations")
+            db.execute("DROP TABLE monitoring_attempts")
+            db.execute("DROP TABLE monitoring_task_history")
+            db.execute("DROP TABLE monitoring_tasks")
             db.execute("DROP TRIGGER profiles_history_update")
             db.execute("DROP TRIGGER profiles_history_delete")
             db.execute("DROP TRIGGER profiles_revision_update")

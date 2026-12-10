@@ -56,8 +56,24 @@ async def prepare(payload, user_id, *, allow_elapsed=False):
                      _proof(payload, user_id, planned, selected, classification))
 
 
+async def restore(payload, user_id, planned_dates, cabins, classification):
+    """Revalidate a durable plan and issue a fresh process-local execution proof.
+
+    An ALL selection remains frozen to the originally captured cabins even
+    when the administrator subsequently enables additional cabins.
+    """
+    current = await prepare(payload, user_id, allow_elapsed=True)
+    if (list(planned_dates) != [day.isoformat() for day in current.dates]
+            or classification != current.classification
+            or not cabins or not set(cabins).issubset(current.cabins)):
+        raise dates.DateError("Captured execution is no longer available")
+    selected = tuple(cabins)
+    return Execution(user_id, current.dates, selected, classification,
+                     _proof(payload, user_id, current.dates, selected, classification))
+
+
 async def search(payload, execution, airline="", time_range=None, authorized=None,
-                 stop_at_price=None, progress=None):
+                 stop_at_price=None, progress=None, observe=None, before_request=None):
     if authorized is None or not isinstance(execution, Execution) or not isinstance(execution.proof, str) or not hmac.compare_digest(
             execution.proof, _proof(payload, execution.owner, execution.dates, execution.cabins, execution.classification)):
         raise dates.DateError("Invalid execution")
@@ -72,12 +88,15 @@ async def search(payload, execution, airline="", time_range=None, authorized=Non
                 raise cabin_search.AccessRevoked
             if day < dates.today():
                 outcomes.append((day, cabin, "SKIPPED", 0))
+                if observe is not None:
+                    await observe(day, cabin, "SKIPPED", [])
             else:
                 one = copy.deepcopy(clean)
                 one["destinations"][0]["departure_date"] = day.isoformat()
                 try:
                     found, status = await cabin_search.search(one, (cabin,), airline, time_range,
-                                                              authorized=authorized, stop_at_price=stop_at_price)
+                                                              authorized=authorized, stop_at_price=stop_at_price,
+                                                              before_request=before_request)
                     count = status[0][1]
                 except dates.DateError:
                     if day >= dates.today():
@@ -88,6 +107,8 @@ async def search(payload, execution, airline="", time_range=None, authorized=Non
                     found = []
                 else:
                     outcomes.append((day, cabin, "FAILED" if count is None else "SUCCESS", count))
+                if observe is not None:
+                    await observe(day, cabin, outcomes[-1][2], found)
                 for result in found:
                     if stop_at_price is not None and cabin_search.valid_dzd(result[0]) and result[0] <= stop_at_price:
                         return [result], outcomes

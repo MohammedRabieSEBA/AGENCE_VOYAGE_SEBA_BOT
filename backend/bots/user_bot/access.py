@@ -51,6 +51,8 @@ async def revoke(user_id):
     pending = [task for task in tasks if task is not current and not task.done()]
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
+    from backend.bots.user_bot import profile_sessions
+    await profile_sessions.revoke(user_id)
     state = sessions.pop(user_id, None)
     if state:
         await state.clear()
@@ -88,6 +90,21 @@ class UserAccessMiddleware(BaseMiddleware):
             logger.error("User access check failed")
             return
         state = data.get("state")
+        if isinstance(event, Message) and not (event.text or "").startswith("/"):
+            from backend.bots.user_bot import profile_sessions
+            stale = await profile_sessions.obsolete_prompt_reply(event, sender.id, chat.id, data["bot"].id, state)
+            if stale:
+                return
+            if stale is False and state is not None:
+                # The reply may have arrived while its prompt was still being
+                # published; the dispatcher cached the earlier FSM state.
+                data["raw_state"] = await state.get_state()
+            from backend.bots.user_bot import task_management
+            stale_task_prompt = await task_management.obsolete_prompt_reply(event, data["bot"].id, state)
+            if stale_task_prompt:
+                return
+            if stale_task_prompt is False and state is not None:
+                data["raw_state"] = await state.get_state()
         if state is not None:
             sessions[sender.id] = state
         task = asyncio.current_task()

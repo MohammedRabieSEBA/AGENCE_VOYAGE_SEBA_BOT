@@ -6,15 +6,16 @@ from datetime import date, datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 from backend.bots.user_bot import bot
-from backend.bots.user_bot import access
 from backend.database import db_manager
-from backend.services import cabin_search, date_search, dates, users, volz_api
+from backend.services import cabin_search, date_search, dates, tasks, users, volz_api
+import executor_support
 import test_workflow
 
 
 class FlexibleDateTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = test_workflow.WorkflowTests.asyncSetUp
     callback = test_workflow.WorkflowTests.callback
+    reply_name = test_workflow.WorkflowTests.reply_name
 
     def payload(self, days=3, trip="OW"):
         destination = {"origin": "ALG", "destination": "CDG", "departure_date": "2026-12-30"}
@@ -147,10 +148,16 @@ class FlexibleDateTests(unittest.IsolatedAsyncioTestCase):
         await self.limit(3)
         payload = self.payload()
         await self.state.set_data({"final_payload": payload, "airline": "AH"})
+        await self.state.set_state(bot.FormRecherche.compagnie)
+        await bot.begin_profile_name(self.message, self.state, 20, payload, "AH", lambda *_: True)
+        self.reply_name()
         self.message.text = "FLEX"
         await bot.save_profile_final(self.message, self.state)
         self.assertEqual((await db_manager.get_profile("FLEX", 20))[0], payload)
         await self.state.set_data({"final_payload": payload, "airline": "AH"})
+        await self.state.set_state(bot.FormRecherche.compagnie)
+        await bot.begin_profile_name(self.message, self.state, 20, payload, "AH", lambda *_: True)
+        self.reply_name()
         await self.limit(1)
         self.message.text = "DENIED"
         await bot.save_profile_final(self.message, self.state)
@@ -195,10 +202,12 @@ class FlexibleDateTests(unittest.IsolatedAsyncioTestCase):
     async def test_monitoring_early_stop_and_captured_permission(self):
         await self.limit(3)
         payload = self.payload()
-        execution = await date_search.prepare(payload, 20)
+        await date_search.prepare(payload, 20)
         await self.limit(1)
         with self.assertRaises(dates.DateError):
             await date_search.prepare(payload, 20)
+        # A persistent launch must recheck the current permission.
+        await self.limit(3)
         calls = []
         async def service(request, airline, time_range):
             calls.append((request["destinations"][0]["departure_date"], request["cabin"]))
@@ -206,9 +215,9 @@ class FlexibleDateTests(unittest.IsolatedAsyncioTestCase):
                 return [(volz_api.Price(40, "DZD"), "Départ 31/12/2026 — First")], "ok"
             return None, "empty"
         sender = AsyncMock()
-        with patch.object(volz_api, "search_flights", side_effect=service), \
-                patch.object(bot, "bot", sender), patch.object(bot.asyncio, "sleep", new_callable=AsyncMock):
-            await bot.monitor_task(20, "P", payload, "", 2, 60, 50, ("08:00", "22:00"), 20, execution=execution)
+        with patch.object(volz_api, "search_flights", side_effect=service):
+            executor, task_id, controller = await executor_support.start(self, payload, attempts=2, sender=sender)
+            await executor_support.finish(executor, task_id, controller)
         self.assertEqual(calls, [("2026-12-30", "ECONOMY"), ("2026-12-30", "FIRST"),
                                  ("2026-12-31", "ECONOMY")])
         self.assertEqual(sender.send_message.await_count, 6)
@@ -217,27 +226,25 @@ class FlexibleDateTests(unittest.IsolatedAsyncioTestCase):
     async def test_each_monitoring_attempt_is_a_complete_multiday_cycle(self):
         await self.limit(3)
         payload = self.payload()
-        execution = await date_search.prepare(payload, 20)
         sender = AsyncMock()
-        with patch.object(volz_api, "search_flights", new_callable=AsyncMock, return_value=(None, "empty")) as search, \
-                patch.object(bot, "bot", sender), patch.object(bot.asyncio, "sleep", new_callable=AsyncMock) as sleep:
-            await bot.monitor_task(20, "P", payload, "", 2, 60, 50, ("08:00", "22:00"), 20, execution=execution)
+        with patch.object(volz_api, "search_flights", new_callable=AsyncMock, return_value=(None, "empty")) as search:
+            executor, task_id, controller = await executor_support.start(self, payload, attempts=2, sender=sender)
+            await executor_support.finish(executor, task_id, controller)
         self.assertEqual(search.await_count, 12)
-        sleep.assert_awaited_once_with(60)
+        cycles = await tasks.attempts(20, 20, task_id)
+        self.assertGreaterEqual((datetime.fromisoformat(cycles[1]["executed_at"])
+                                 - datetime.fromisoformat(cycles[0]["executed_at"])).total_seconds(), 60)
 
     async def test_revocation_cancels_running_multiday_execution(self):
         await self.limit(3)
         payload = self.payload()
-        execution = await date_search.prepare(payload, 20)
         started = asyncio.Event()
         sender = AsyncMock()
         async def service(*args):
             started.set()
             await asyncio.Event().wait()
-        with patch.object(volz_api, "search_flights", side_effect=service) as search, patch.object(bot, "bot", sender):
-            task = asyncio.create_task(bot.monitor_task(
-                20, "P", payload, "", 1, 0, 50, ("08:00", "22:00"), 20, execution=execution))
-            access.track(20, task)
+        with patch.object(volz_api, "search_flights", side_effect=service) as search:
+            executor, task_id, task = await executor_support.start(self, payload, sender=sender)
             await started.wait()
             await users.change_status(20, 1, "SUSPENDED")
             self.assertTrue(task.cancelled())
@@ -255,9 +262,9 @@ class FlexibleDateTests(unittest.IsolatedAsyncioTestCase):
             clock[0] = date(2027, 1, 2)
             return None, "empty"
         with patch.object(dates, "today", side_effect=lambda: clock[0]):
-            execution = await date_search.prepare(payload, 20)
-            with patch.object(volz_api, "search_flights", side_effect=service), patch.object(bot, "bot", sender):
-                await bot.monitor_task(20, "P", payload, "", 2, 60, 50, ("08:00", "22:00"), 20, execution=execution)
+            with patch.object(volz_api, "search_flights", side_effect=service):
+                executor, task_id, controller = await executor_support.start(self, payload, attempts=2, sender=sender)
+                await executor_support.finish(executor, task_id, controller)
             self.assertEqual(calls, ["2026-12-30"])
             self.assertIn("expirées", sender.send_message.await_args.args[1])
             with self.assertRaises(dates.DateError):

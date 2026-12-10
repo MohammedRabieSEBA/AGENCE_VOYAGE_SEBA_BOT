@@ -80,14 +80,22 @@ def api_payload(payload, cabin):
     return result
 
 
-async def search(payload, selected, airline="", time_range=None, authorized=None, stop_at_price=None):
+async def search(payload, selected, airline="", time_range=None, authorized=None, stop_at_price=None,
+                 before_request=None):
     """Return results and per-class outcomes; stop immediately on a monitoring match."""
     offers, outcomes, seen = [], [], set()
     for cabin in selected:
         if authorized is not None and not await authorized():
             raise AccessRevoked
         try:
-            results, _ = await volz_api.search_flights(api_payload(payload, cabin), airline, time_range)
+            request = api_payload(payload, cabin)
+            if before_request is not None:
+                await before_request()
+            token = volz_api.request_guard.set(before_request)
+            try:
+                results, _ = await volz_api.search_flights(request, airline, time_range)
+            finally:
+                volz_api.request_guard.reset(token)
         except volz_api.SearchError:
             outcomes.append((cabin, None))
             continue

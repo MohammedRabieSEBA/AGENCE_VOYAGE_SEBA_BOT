@@ -4,19 +4,22 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
-from aiogram.types import Update
+from aiogram.types import ForceReply, Update
 
 from backend.bots.user_bot import access, bot
 from backend.database import db_manager
-from backend.services import users, volz_api, date_search
+from backend.services import users, volz_api, task_executor
+import executor_support
 
 
 class OfflineBot(Bot):
     def __init__(self):
         self.calls = []
+        self.prompt_id = 100000
 
     @property
     def id(self):
@@ -24,6 +27,9 @@ class OfflineBot(Bot):
 
     async def __call__(self, method, **kwargs):
         self.calls.append(method)
+        if isinstance(getattr(method, "reply_markup", None), ForceReply):
+            self.prompt_id += 1
+            return SimpleNamespace(message_id=self.prompt_id)
         return True
 
 
@@ -47,23 +53,38 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.fake_patch.stop)
         self.n = 0
 
+    async def start_monitor_executor(self):
+        async def send_monitor(owner, text):
+            await bot.bot.send_message(owner, text, parse_mode=None)
+        executor = task_executor.TaskExecutor(send_monitor, track=access.track, notification_delay=0)
+        executor_patch = patch.object(bot, "monitor_executor", executor)
+        executor_patch.start()
+        self.addCleanup(executor_patch.stop)
+        self.addAsyncCleanup(executor.shutdown)
+        await executor.start()
+
     async def asyncTearDown(self):
         for user_id in tuple(access.active):
             await access.revoke(user_id)
         for state in tuple(access.sessions.values()):
             await state.clear()
         access.sessions.clear()
+        await bot.profile_sessions.shutdown()
         for task in tuple(bot.fsm_timeouts.values()):
             task.cancel()
         bot.fsm_timeouts.clear()
 
-    async def send(self, user_id, text=None, callback=None, group=False):
+    async def send(self, user_id, text=None, callback=None, group=False, reply_to=None):
         self.n += 1
         sender = {"id": user_id, "is_bot": False, "first_name": "Test"}
         chat = {"id": -77 if group else user_id, "type": "group" if group else "private"}
         message = {"message_id": self.n, "date": 1, "chat": chat, "from": sender}
         if callback is None:
             message["text"] = text
+            if reply_to is not None:
+                message["reply_to_message"] = {"message_id": reply_to, "date": 1, "chat": chat,
+                                               "from": {"id": 991, "is_bot": True, "first_name": "Bot"},
+                                               "text": bot.profile_sessions.PROMPT_TEXT}
             data = {"update_id": self.n, "message": message}
         else:
             data = {"update_id": self.n, "callback_query": {
@@ -113,7 +134,8 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
         await self.authorize(301)
         await self.send(301, "/start")
         self.assertEqual(type(self.fake.calls[-1]).__name__, "SendMessage")
-        self.assertEqual(len(self.fake.calls[-1].reply_markup.inline_keyboard), 2)
+        self.assertEqual([row[0].callback_data for row in self.fake.calls[-1].reply_markup.inline_keyboard],
+                         ["menu_search", "menu_profiles", "menu_tasks"])
         await self.send(301, callback="menu_search")
         self.assertIn("départ", self.fake.calls[-1].text)
         await self.send(301, "ALG")
@@ -132,10 +154,10 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.Event().wait()
         with patch.object(volz_api, "search_flights", side_effect=blocked):
-            payload = {"trip_type": "OW", "cabin": "ECONOMY", "destinations": [{"origin": "ALG", "destination": "CDG", "departure_date": "2026-07-25"}]}
-            execution = await date_search.prepare(payload, 401)
-            task = asyncio.create_task(bot.monitor_task(401, "A", payload, "", 1, 1, 50, ("00:00", "23:59"), 401, execution=execution))
-            access.track(401, task)
+            payload = {"trip_type": "OW", "adults": 1, "cabin": "ECONOMY",
+                       "destinations": [{"origin": "ALG", "destination": "CDG", "departure_date": "2026-07-25"}]}
+            executor, task_id, task = await executor_support.start(
+                self, payload, owner=401, profile="A", times=("00:00", "23:59"), sender=self.fake)
             await started.wait()
             self.assertTrue(await users.change_status(401, 8, "SUSPENDED"))
             self.assertTrue(task.cancelled())
@@ -235,12 +257,9 @@ class AccessTests(unittest.IsolatedAsyncioTestCase):
             reached_second.set()
             await asyncio.Event().wait()
         with patch.object(volz_api, "search_flights", side_effect=service) as search:
-            payload = {"trip_type": "OW", "cabin_selection": {"mode": "SELECTED", "classes": ["ECONOMY", "PREMIUM_ECONOMY", "FIRST"]},
+            payload = {"trip_type": "OW", "adults": 1, "cabin_selection": {"mode": "SELECTED", "classes": ["ECONOMY", "PREMIUM_ECONOMY", "FIRST"]},
                        "destinations": [{"origin": "ALG", "destination": "CDG", "departure_date": "2026-07-25"}]}
-            execution = await date_search.prepare(payload, 504)
-            task = asyncio.create_task(bot.monitor_task(
-                504, "P", payload, "", 1, 0, 50, ("08:00", "22:00"), 504, execution=execution))
-            access.track(504, task)
+            executor, task_id, task = await executor_support.start(self, payload, owner=504, sender=self.fake)
             await reached_second.wait()
             self.fake.calls.clear()
             await users.change_status(504, 8, "SUSPENDED")
